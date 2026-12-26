@@ -4,15 +4,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
-from fake_useragent import UserAgent
 from pymongo import AsyncMongoClient
 
 WORKERS = 2
 BATCH = 500
-FAST = os.getenv("FAST") == "1"  # chỉ gọi reactdata theo ID, bỏ trang .html
 RETRY_ROUNDS = 2
-ua = UserAgent(platforms="desktop")
-SITES = ["https://www.glamira.com", "https://www.glamira.co.uk"]  # đã xem robots.txt
+SITES = ["https://www.glamira.com", "https://www.glamira.co.uk"]
+PRODUCT_PATH = "/catalog/product/view/id/{}"
 OPTIONS_URL = SITES[0] + "/productcustomizer/reactdata/index/id/{}/?currency=USD"
 stop = asyncio.Event()
 blocked = 0
@@ -24,7 +22,6 @@ def json_after(text, pattern):
 
 
 def parse(html):
-    """Trang sản phẩm: chỉ lấy tên, category và đánh giá."""
     event = json_after(html, r'window\.dataLayer\.push\((?=\{"event":"productPage")')
     if not event:
         return {}
@@ -34,7 +31,6 @@ def parse(html):
     stars = rating.get("ratingValue")
     reviews = rating.get("reviewCount")
     if not rating:
-        # Sản phẩm chưa có đánh giá: trang hiện điểm chung của toàn bộ GLAMIRA
         avg = re.search(r'class="rating-average">[^<]*<span>([\d.]+)', html)
         count = re.search(r'class="rating-count">[^<]*<span>(\d+)', html)
         if avg and count:
@@ -53,7 +49,6 @@ def joined(values, sep="/"):
 
 
 def summarize(data):
-    """reactdata: giá gốc, detail và các lựa chọn, mỗi loại gộp thành một chuỗi."""
     price = data["product_price"]
     options = data.get("options") or []
     values = [v for o in options for v in o.get("values") or []]
@@ -83,13 +78,30 @@ def summarize(data):
     }
 
 
+REASONS = {403: "bị từ chối truy cập", 404: "không tìm thấy trang",
+           429: "gửi quá nhiều request", 500: "máy chủ lỗi",
+           502: "máy chủ lỗi", 503: "máy chủ tạm ngưng hoặc đang chặn"}
+
+
+def describe(e):
+    if isinstance(e, httpx.HTTPStatusError):
+        code = e.response.status_code
+        return f"HTTP {code}: {REASONS.get(code, 'lỗi HTTP')}"
+    if isinstance(e, httpx.TimeoutException):
+        return "quá thời gian chờ"
+    if isinstance(e, httpx.TransportError):
+        return f"lỗi mạng ({type(e).__name__})"
+    if isinstance(e, json.JSONDecodeError):
+        return "dữ liệu trả về không phải JSON"
+    return f"{type(e).__name__}: {e}"
+
+
 async def get(http, url):
-    """Tải một URL, có nghỉ giữa các lần. Bị chặn nhiều lần thì dừng cả chương trình."""
     global blocked
     await asyncio.sleep(random.uniform(1.5, 4.2))
     if stop.is_set():
         return None
-    r = await http.get(url, headers={"User-Agent": ua.random})
+    r = await http.get(url, headers={"User-Agent": "glamira-course-project/0.1"})
     if r.status_code in (403, 429):
         blocked += 1
         if blocked >= 5:
@@ -101,17 +113,15 @@ async def get(http, url):
     return r
 
 
-def page_urls(urls):
-    paths = [urlsplit(u).path for u in urls]
-    paths = [p for p in dict.fromkeys(paths) if p.endswith(".html") and p.count("/") < 3]
-    return [site + p for p in paths[:2] for site in SITES]
+def product_urls(pid):
+    return [f"{site}{PRODUCT_PATH.format(pid)}" for site in SITES]
 
 
 async def crawl(db, http, doc):
     pid = doc["_id"]
     row = {"product_id": pid, "status": "failed", "errors": []}
     page = {}
-    for url in [] if FAST else page_urls(doc["urls"]):
+    for url in product_urls(pid):
         try:
             r = await get(http, url)
             if r is None:
@@ -120,21 +130,16 @@ async def crawl(db, http, doc):
             if data.pop("page_product_id", None) == pid:
                 page = {**data, "source_url": url}
                 break
-            row["errors"].append(f"không đúng sản phẩm {url}")
+            row["errors"].append(f"trang | không đúng sản phẩm hoặc không đọc được | {url}")
         except Exception as e:
-            row["errors"].append(f"{type(e).__name__} {url}")
+            row["errors"].append(f"trang | {describe(e)} | {url}")
 
     try:
         r = await get(http, OPTIONS_URL.format(pid))
         if r is None:
             return
         row.update(page)
-        data = r.json()
-        row.update(summarize(data))
-        if FAST:  # không có trang nên category lấy theo loại sản phẩm (ring, ...)
-            page = {"category": data.get("product_type"), "rating_scope": None,
-                    "source_url": str(r.url)}
-            row.update(page)
+        row.update(summarize(r.json()))
         await db.product_options.replace_one(
             {"product_id": pid},
             {"product_id": pid, "raw_zlib": zlib.compress(r.content)}, upsert=True)
@@ -143,8 +148,12 @@ async def crawl(db, http, doc):
             del row["errors"]
     except Exception as e:
         row.update(page)
-        row["errors"].append(f"options {type(e).__name__}")
+        row["errors"].append(f"options | {describe(e)} | {OPTIONS_URL.format(pid)}")
 
+    if row["status"] != "ok":
+        print(f"\n{pid} THẤT BẠI", *row["errors"], sep="\n  - ", flush=True)
+        if await db.products.find_one({"product_id": pid, "status": "ok"}):
+            return
     await db.products.replace_one({"product_id": pid}, row, upsert=True)
     print(pid, row["status"], row.get("product_name"), "|", row.get("price"), flush=True)
 
@@ -154,7 +163,7 @@ async def worker(queue, db, http):
         doc = queue.get_nowait()
         try:
             await crawl(db, http, doc)
-        except Exception as e:  # lỗi của một sản phẩm không làm sập cả chương trình
+        except Exception as e:
             print(f"LỖI {doc['_id']}: {type(e).__name__}: {e}", flush=True)
 
 
@@ -183,7 +192,7 @@ async def main(limit):
     db = client.countly
     for name in ("products", "product_options"):
         await db[name].create_index("product_id", unique=True)
-    done = set(await db.products.distinct("product_id", {"status": "ok", "rating_scope": {"$exists": True}}))
+    done = set(await db.products.distinct("product_id", {"status": "ok", "description": {"$exists": True}}))
     todo = [d async for d in db.product_urls.find().sort("_id") if d["_id"] not in done]
     todo = todo[:limit]
     print(f"đã xong {len(done):,}, lần này crawl {len(todo):,}", flush=True)
@@ -195,7 +204,7 @@ async def main(limit):
                 for d in docs[start:start + BATCH]:
                     queue.put_nowait(d)
                 await asyncio.gather(*(worker(queue, db, http) for _ in range(WORKERS)))
-                await export_csv(db)  # checkpoint sau mỗi lô
+                await export_csv(db)
                 if stop.is_set():
                     return
                 print(f"== {label}: {min(start + BATCH, len(docs)):,}/{len(docs):,} ==",
@@ -203,7 +212,7 @@ async def main(limit):
                 await asyncio.sleep(3)
 
         await run(todo, "crawl")
-        for n in range(1, RETRY_ROUNDS + 1):  # xong lượt chính mới crawl lại phần fail
+        for n in range(1, RETRY_ROUNDS + 1):
             ok = set(await db.products.distinct("product_id", {"status": "ok"}))
             retry = [d for d in todo if d["_id"] not in ok]
             if not retry or stop.is_set():
