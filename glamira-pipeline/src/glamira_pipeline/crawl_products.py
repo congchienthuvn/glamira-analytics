@@ -4,10 +4,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+from fake_useragent import UserAgent
 from pymongo import AsyncMongoClient
 
 WORKERS = 2
-BATCH = 1000
+BATCH = 500
+RETRY_ROUNDS = 2
+ua = UserAgent(platforms="desktop")
 SITES = ["https://www.glamira.com", "https://www.glamira.co.uk"]  # đã xem robots.txt
 OPTIONS_URL = SITES[0] + "/productcustomizer/reactdata/index/id/{}/?currency=USD"
 stop = asyncio.Event()
@@ -49,6 +52,7 @@ def joined(values, sep="/"):
 
 
 def summarize(data):
+    """reactdata: giá gốc, detail và các lựa chọn, mỗi loại gộp thành một chuỗi."""
     price = data["product_price"]
     options = data.get("options") or []
     values = [v for o in options for v in o.get("values") or []]
@@ -61,6 +65,7 @@ def summarize(data):
     return {
         "product_name": data.get("name"),
         "price": f'{float(price["full_price"]):.2f} {price["currencyCode"]}',
+        "gold_weight": data.get("gold_weight"),
         "details": {a["label"]: a["value"] for a in data["attributes"].values()
                     if a.get("label") and isinstance(a.get("value"), str)
                     and a.get("code") != "product_dimension"},
@@ -83,7 +88,7 @@ async def get(http, url):
     await asyncio.sleep(random.uniform(1.5, 4.2))
     if stop.is_set():
         return None
-    r = await http.get(url)
+    r = await http.get(url, headers={"User-Agent": ua.random})
     if r.status_code in (403, 429):
         blocked += 1
         if blocked >= 5:
@@ -140,7 +145,11 @@ async def crawl(db, http, doc):
 
 async def worker(queue, db, http):
     while not queue.empty() and not stop.is_set():
-        await crawl(db, http, queue.get_nowait())
+        doc = queue.get_nowait()
+        try:
+            await crawl(db, http, doc)
+        except Exception as e:  # lỗi của một sản phẩm không làm sập cả chương trình
+            print(f"LỖI {doc['_id']}: {type(e).__name__}: {e}", flush=True)
 
 
 async def export_csv(db):
@@ -154,6 +163,14 @@ async def export_csv(db):
                              if isinstance(v, (dict, list)) else v for k, v in p.items()})
 
 
+async def export_failed(db):
+    with open(Path.home() / "data/failed_products.csv", "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["product_id", "errors"])
+        async for p in db.products.find({"status": "failed"}):
+            writer.writerow([p["product_id"], " | ".join(p.get("errors", []))])
+
+
 async def main(limit):
     client = AsyncMongoClient("localhost", int(os.getenv("MONGO_PORT", "27017")),
                               username="cong", password=getpass(), authSource="admin")
@@ -165,20 +182,31 @@ async def main(limit):
     todo = todo[:limit]
     print(f"đã xong {len(done):,}, lần này crawl {len(todo):,}", flush=True)
     (Path.home() / "data").mkdir(exist_ok=True)
-    headers = {"User-Agent": "glamira-course-project/0.1"}
-    async with httpx.AsyncClient(headers=headers, timeout=30, follow_redirects=True) as http:
-        for start in range(0, len(todo), BATCH):
-            queue = asyncio.Queue()
-            for d in todo[start:start + BATCH]:
-                queue.put_nowait(d)
-            await asyncio.gather(*(worker(queue, db, http) for _ in range(WORKERS)))
-            await export_csv(db)
-            if stop.is_set():
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as http:
+        async def run(docs, label):
+            for start in range(0, len(docs), BATCH):
+                queue = asyncio.Queue()
+                for d in docs[start:start + BATCH]:
+                    queue.put_nowait(d)
+                await asyncio.gather(*(worker(queue, db, http) for _ in range(WORKERS)))
+                await export_csv(db)  # checkpoint sau mỗi lô
+                if stop.is_set():
+                    return
+                print(f"== {label}: {min(start + BATCH, len(docs)):,}/{len(docs):,} ==",
+                      flush=True)
+                await asyncio.sleep(3)
+
+        await run(todo, "crawl")
+        for n in range(1, RETRY_ROUNDS + 1):  # xong lượt chính mới crawl lại phần fail
+            ok = set(await db.products.distinct("product_id", {"status": "ok"}))
+            retry = [d for d in todo if d["_id"] not in ok]
+            if not retry or stop.is_set():
                 break
-            ok = await db.products.count_documents({"status": "ok"})
-            print(f"== checkpoint {min(start + BATCH, len(todo)):,}/{len(todo):,}, "
-                  f"tổng ok {ok:,} ==", flush=True)
-            await asyncio.sleep(3)
+            print(f"Crawl lại lần {n}: {len(retry):,} sản phẩm", flush=True)
+            await asyncio.sleep(60)
+            await run(retry, f"retry {n}")
+
+    await export_failed(db)
     await client.close()
     if stop.is_set():
         sys.exit("Bị chặn 5 lần, đã dừng.")
