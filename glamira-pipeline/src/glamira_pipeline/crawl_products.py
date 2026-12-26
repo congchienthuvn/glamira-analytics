@@ -9,6 +9,7 @@ from pymongo import AsyncMongoClient
 
 WORKERS = 2
 BATCH = 500
+FAST = os.getenv("FAST") == "1"  # chỉ gọi reactdata theo ID, bỏ trang .html
 RETRY_ROUNDS = 2
 ua = UserAgent(platforms="desktop")
 SITES = ["https://www.glamira.com", "https://www.glamira.co.uk"]  # đã xem robots.txt
@@ -110,7 +111,7 @@ async def crawl(db, http, doc):
     pid = doc["_id"]
     row = {"product_id": pid, "status": "failed", "errors": []}
     page = {}
-    for url in page_urls(doc["urls"]):
+    for url in [] if FAST else page_urls(doc["urls"]):
         try:
             r = await get(http, url)
             if r is None:
@@ -128,7 +129,12 @@ async def crawl(db, http, doc):
         if r is None:
             return
         row.update(page)
-        row.update(summarize(r.json()))
+        data = r.json()
+        row.update(summarize(data))
+        if FAST:  # không có trang nên category lấy theo loại sản phẩm (ring, ...)
+            page = {"category": data.get("product_type"), "rating_scope": None,
+                    "source_url": str(r.url)}
+            row.update(page)
         await db.product_options.replace_one(
             {"product_id": pid},
             {"product_id": pid, "raw_zlib": zlib.compress(r.content)}, upsert=True)
