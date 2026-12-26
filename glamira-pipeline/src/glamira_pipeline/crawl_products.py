@@ -1,69 +1,188 @@
-import json, random, re, sys, time
-from datetime import datetime, timezone
+import asyncio, csv, json, os, random, re, sys, zlib
 from getpass import getpass
 from pathlib import Path
 from urllib.parse import urlsplit
-import requests
-from bs4 import BeautifulSoup
-from pymongo import MongoClient
 
-db = MongoClient("localhost", 27017, username="cong",
-                 password=getpass(), authSource="admin").countly
-db.products.create_index("product_id", unique=True)
-http = requests.Session()
-http.headers["User-Agent"] = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                              "(KHTML, like Gecko) Chrome/130.0 Safari/537.36")
+import httpx
+from pymongo import AsyncMongoClient
 
-def candidates(urls):
-    clean = [u.split("?")[0] for u in urls]
-    english = ["https://www.glamira.co.uk" + urlsplit(u).path for u in clean]
-    return list(dict.fromkeys(english + clean))[:4]
-
-def parse(html):
-    m = re.search(r"var\s+react_data\s*=\s*", html)
-    if m:
-        d, _ = json.JSONDecoder().raw_decode(html, m.end())
-        return {"page_product_id": str(d.get("product_id")),
-                "product_name": d.get("name"), "category": d.get("category_name"),
-                "sku": d.get("sku"), "price": d.get("price")}
-    h1 = BeautifulSoup(html, "html.parser").select_one("h1")
-    return {"product_name": h1.get_text(strip=True)} if h1 else {}
-
-limit = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-done = set(db.products.distinct("product_id", {"status": "ok"}))
-todo = [d for d in db.product_urls.find().sort("_id") if d["_id"] not in done]
+WORKERS = 2
+BATCH = 1000
+SITES = ["https://www.glamira.com", "https://www.glamira.co.uk"]  # đã xem robots.txt
+OPTIONS_URL = SITES[0] + "/productcustomizer/reactdata/index/id/{}/?currency=USD"
+stop = asyncio.Event()
 blocked = 0
 
-for i, doc in enumerate(todo[:limit or None], 1):
+
+def json_after(text, pattern):
+    m = re.search(pattern, text)
+    return json.JSONDecoder().raw_decode(text, m.end())[0] if m else None
+
+
+def parse(html):
+    """Trang sản phẩm: chỉ lấy tên, category và đánh giá."""
+    event = json_after(html, r'window\.dataLayer\.push\((?=\{"event":"productPage")')
+    if not event:
+        return {}
+    p = event["product"]
+    rating = json_after(html, r'"aggregateRating"\s*:\s*') or {}
+    scope = "product" if rating else None
+    stars = rating.get("ratingValue")
+    reviews = rating.get("reviewCount")
+    if not rating:
+        # Sản phẩm chưa có đánh giá: trang hiện điểm chung của toàn bộ GLAMIRA
+        avg = re.search(r'class="rating-average">[^<]*<span>([\d.]+)', html)
+        count = re.search(r'class="rating-count">[^<]*<span>(\d+)', html)
+        if avg and count:
+            scope, stars, reviews = "all_glamira", float(avg[1]), int(count[1])
+    texts = [json.loads(t) for t in
+             re.findall(r'"description"\s*:\s*("(?:[^"\\]|\\.)*")', html)]
+    return {"page_product_id": p["id"].split("_")[0],
+            "product_name": p.get("name"), "category": p.get("category"),
+            "category_path": p.get("path"),
+            "description": max(texts, key=len, default=None),
+            "rating": stars, "reviews": reviews, "rating_scope": scope}
+
+
+def joined(values, sep="/"):
+    return sep.join(dict.fromkeys(str(v).strip() for v in values if v not in (None, "")))
+
+
+def summarize(data):
+    price = data["product_price"]
+    options = data.get("options") or []
+    values = [v for o in options for v in o.get("values") or []]
+    stones = [v for v in values if v.get("stone_group")]
+    group = lambda g: joined(v["title"] for v in stones if v["stone_group"] == g)
+    qualities = []
+    for v in stones:
+        q = v.get("stone_quality") or []
+        qualities += [x.get("label") for x in (q.values() if isinstance(q, dict) else q)]
+    return {
+        "product_name": data.get("name"),
+        "price": f'{float(price["full_price"]):.2f} {price["currencyCode"]}',
+        "details": {a["label"]: a["value"] for a in data["attributes"].values()
+                    if a.get("label") and isinstance(a.get("value"), str)
+                    and a.get("code") != "product_dimension"},
+        "color": joined(c for v in values for c in (v.get("colour") or "").split("_")),
+        "metal": joined(v.get("metal") for v in values),
+        "diamond": group("diamond"),
+        "precious_stone": group("precious_stone"),
+        "semi_precious_stone": group("semi_precious"),
+        "synthetic_zirconia": group("zirconia"),
+        "moissanite": group("moissanite"),
+        "quality": joined(qualities),
+        "ring_size": joined((s["size"] for v in values
+                             for s in v.get("ringsize_values") or [] if s["value"]), ", "),
+    }
+
+
+async def get(http, url):
+    """Tải một URL, có nghỉ giữa các lần. Bị chặn nhiều lần thì dừng cả chương trình."""
+    global blocked
+    await asyncio.sleep(random.uniform(1.5, 4.2))
+    if stop.is_set():
+        return None
+    r = await http.get(url)
+    if r.status_code in (403, 429):
+        blocked += 1
+        if blocked >= 5:
+            stop.set()
+        await asyncio.sleep(60)
+    elif r.is_success:
+        blocked = 0
+    r.raise_for_status()
+    return r
+
+
+def page_urls(urls):
+    paths = [urlsplit(u).path for u in urls]
+    paths = [p for p in dict.fromkeys(paths) if p.endswith(".html") and p.count("/") < 3]
+    return [site + p for p in paths[:2] for site in SITES]
+
+
+async def crawl(db, http, doc):
     pid = doc["_id"]
     row = {"product_id": pid, "status": "failed", "errors": []}
-    for url in candidates(doc["urls"]):
-        time.sleep(random.uniform(1.5, 4.2))
+    page = {}
+    for url in page_urls(doc["urls"]):
         try:
-            r = http.get(url, timeout=20)
-            if r.status_code in (403, 429):
-                blocked += 1
-                row["errors"].append(f"{r.status_code} {url}")
-                time.sleep(60)
-                break
-            r.raise_for_status()
-            blocked = 0
-            sample = Path.home() / "data/sample_product.html"
-            if not sample.exists():
-                sample.write_text(r.text)
+            r = await get(http, url)
+            if r is None:
+                return
             data = parse(r.text)
-            if data.get("page_product_id", pid) != pid:
-                row["errors"].append(f"sai product_id {url}")
-            elif data.get("product_name"):
-                row.update(data, source_url=url,
-                           status="ok" if data.get("category") else "no_category")
+            if data.pop("page_product_id", None) == pid:
+                page = {**data, "source_url": url}
                 break
-            else:
-                row["errors"].append(f"không parse được {url}")
+            row["errors"].append(f"không đúng sản phẩm {url}")
         except Exception as e:
             row["errors"].append(f"{type(e).__name__} {url}")
-    row["crawled_at"] = datetime.now(timezone.utc)
-    db.products.replace_one({"product_id": pid}, row, upsert=True)
-    print(i, pid, row["status"], row.get("product_name"), "|", row.get("category"))
-    if blocked >= 5:
-        sys.exit("Bị chặn 5 lần liên tiếp, dừng lại.")
+
+    try:
+        r = await get(http, OPTIONS_URL.format(pid))
+        if r is None:
+            return
+        row.update(page)
+        row.update(summarize(r.json()))
+        await db.product_options.replace_one(
+            {"product_id": pid},
+            {"product_id": pid, "raw_zlib": zlib.compress(r.content)}, upsert=True)
+        if page:
+            row["status"] = "ok"
+            del row["errors"]
+    except Exception as e:
+        row.update(page)
+        row["errors"].append(f"options {type(e).__name__}")
+
+    await db.products.replace_one({"product_id": pid}, row, upsert=True)
+    print(pid, row["status"], row.get("product_name"), "|", row.get("price"), flush=True)
+
+
+async def worker(queue, db, http):
+    while not queue.empty() and not stop.is_set():
+        await crawl(db, http, queue.get_nowait())
+
+
+async def export_csv(db):
+    rows = [p async for p in db.products.find({}, {"_id": 0})]
+    fields = list(dict.fromkeys(k for p in rows for k in p))
+    with open(Path.home() / "data/products.csv", "w", newline="") as f:
+        writer = csv.DictWriter(f, fields)
+        writer.writeheader()
+        for p in rows:
+            writer.writerow({k: json.dumps(v, ensure_ascii=False)
+                             if isinstance(v, (dict, list)) else v for k, v in p.items()})
+
+
+async def main(limit):
+    client = AsyncMongoClient("localhost", int(os.getenv("MONGO_PORT", "27017")),
+                              username="cong", password=getpass(), authSource="admin")
+    db = client.countly
+    for name in ("products", "product_options"):
+        await db[name].create_index("product_id", unique=True)
+    done = set(await db.products.distinct("product_id", {"status": "ok", "rating_scope": {"$exists": True}}))
+    todo = [d async for d in db.product_urls.find().sort("_id") if d["_id"] not in done]
+    todo = todo[:limit]
+    print(f"đã xong {len(done):,}, lần này crawl {len(todo):,}", flush=True)
+    (Path.home() / "data").mkdir(exist_ok=True)
+    headers = {"User-Agent": "glamira-course-project/0.1"}
+    async with httpx.AsyncClient(headers=headers, timeout=30, follow_redirects=True) as http:
+        for start in range(0, len(todo), BATCH):
+            queue = asyncio.Queue()
+            for d in todo[start:start + BATCH]:
+                queue.put_nowait(d)
+            await asyncio.gather(*(worker(queue, db, http) for _ in range(WORKERS)))
+            await export_csv(db)
+            if stop.is_set():
+                break
+            ok = await db.products.count_documents({"status": "ok"})
+            print(f"== checkpoint {min(start + BATCH, len(todo)):,}/{len(todo):,}, "
+                  f"tổng ok {ok:,} ==", flush=True)
+            await asyncio.sleep(3)
+    await client.close()
+    if stop.is_set():
+        sys.exit("Bị chặn 5 lần, đã dừng.")
+
+
+if __name__ == "__main__":
+    asyncio.run(main(int(sys.argv[1]) if len(sys.argv) > 1 else None))
