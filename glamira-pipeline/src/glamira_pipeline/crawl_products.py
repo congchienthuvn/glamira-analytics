@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 from pymongo import MongoClient
 
 db = MongoClient("localhost", 27017, username="cong",
-                 password=getpass(), authSource="admin").countly
+                 password=getpass(), authSource="admin").data
 db.products.create_index("product_id", unique=True)
 http = requests.Session()
 http.headers["User-Agent"] = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "

@@ -4,7 +4,7 @@ from pathlib import Path
 from pymongo import MongoClient
 
 db = MongoClient("localhost", 27017, username="cong",
-                 password=getpass(), authSource="admin").countly
+                 password=getpass(), authSource="admin").data
 
 CURRENT = ["view_product_detail", "select_product_option",
            "select_product_option_quality", "add_to_cart_action",
