@@ -16,7 +16,7 @@ proc = subprocess.run(
         "--drop",
         "--username=cong",
         "--authenticationDatabase=admin",
-        "--nsInclude=countly.summary",
+        "--db=countly", "--collection=summary",
         str(SOURCE),
     ],
     check=False,

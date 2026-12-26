@@ -5,7 +5,7 @@ import IP2Location
 from pymongo import MongoClient
 
 db = MongoClient("localhost", 27017, username="cong",
-                 password=getpass(), authSource="admin").data
+                 password=getpass(), authSource="admin").countly
 geo = IP2Location.IP2Location(str(Path.home() / "data/IP-COUNTRY-REGION-CITY.BIN"))
 
 db.ip_locations.drop()
